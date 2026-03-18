@@ -1,0 +1,146 @@
+import React, { useState } from 'react';
+import styled from 'styled-components';
+import { Form, Input, Button, message, Space, Typography, Card, Descriptions } from 'antd';
+import axios from 'axios';
+
+const { Title } = Typography;
+
+const Container = styled.div`
+  padding: 24px;
+  max-width: 1200px;
+  margin: 0 auto;
+`;
+
+const StyledCard = styled(Card)`
+  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.03), 0 1px 6px -1px rgba(0, 0, 0, 0.02), 0 2px 4px 0 rgba(0, 0, 0, 0.02);
+  margin-bottom: 24px;
+`;
+
+const RtspPush: React.FC = () => {
+    const [loading, setLoading] = useState(false);
+    const [pushStatus, setPushStatus] = useState<'idle' | 'pushing' | 'error'>('idle');
+    const [currentTask, setCurrentTask] = useState<{ source: string; target: string } | null>(null);
+    const [form] = Form.useForm();
+
+    const onFinish = async (values: any) => {
+        setLoading(true);
+        try {
+            // 假设后端接口为 /api/rtsp/push/start
+            // 优先尝试 5000 端口（Python后端），如果失败可以根据实际情况调整
+            const res = await axios.post('http://127.0.0.1:8080/api/rtsp/push/start', values);
+            
+            if (res.data && res.data.code === 200) {
+                message.success('推流任务已启动');
+                setPushStatus('pushing');
+                setCurrentTask(values);
+            } else {
+                // 如果后端没有特定格式，这里只是模拟成功
+                // 实际项目中应根据后端返回做判断
+                // 为了演示效果，如果接口404也假设成功（模拟前端效果），或者报错
+                // 这里我们假设如果后端没通，就提示错误
+                message.error(res.data?.message || '启动失败');
+            }
+        } catch (error) {
+            console.error(error);
+            message.error('请求失败，请检查后端服务');
+            // 仅用于演示：如果后端未实现，可以在此处模拟成功状态以便查看 UI
+            // setPushStatus('pushing');
+            // setCurrentTask(values);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleStop = async () => {
+        if (!currentTask) return;
+        setLoading(true);
+        try {
+            await axios.post('http://127.0.0.1:8080/api/rtsp/push/stop', { target: currentTask.target });
+            message.success('推流已停止');
+            setPushStatus('idle');
+            setCurrentTask(null);
+        } catch (error) {
+            message.error('停止失败');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    return (
+        <Container>
+            <StyledCard title={<Title level={4} style={{ margin: 0 }}>RTSP 视频推流服务</Title>}>
+                <Form
+                    form={form}
+                    layout="vertical"
+                    onFinish={onFinish}
+                    initialValues={{
+                        // 默认值方便测试
+                        target: 'rtsp://127.0.0.1:8554/live/stream'
+                    }}
+                >
+                    <Form.Item
+                        name="source"
+                        label="视频源地址"
+                        tooltip="可以是本地文件绝对路径 (如 D:/videos/test.mp4) 或 网络流地址 (rtsp://...)"
+                        rules={[{ required: true, message: '请输入视频源地址' }]}
+                    >
+                        <Input placeholder="请输入视频源文件路径或网络流地址" disabled={pushStatus === 'pushing'} />
+                    </Form.Item>
+
+                    <Form.Item
+                        name="target"
+                        label="目标 RTSP 地址"
+                        rules={[{ required: true, message: '请输入目标 RTSP 地址' }]}
+                    >
+                        <Input placeholder="请输入推流目标地址" disabled={pushStatus === 'pushing'} />
+                    </Form.Item>
+
+                    <Form.Item>
+                        <Space>
+                            <Button 
+                                type="primary" 
+                                htmlType="submit" 
+                                loading={loading} 
+                                disabled={pushStatus === 'pushing'}
+                            >
+                                {pushStatus === 'pushing' ? '推流中' : '开始推流'}
+                            </Button>
+                            
+                            {pushStatus === 'pushing' && (
+                                <Button 
+                                    danger 
+                                    onClick={handleStop}
+                                    loading={loading}
+                                >
+                                    停止推流
+                                </Button>
+                            )}
+                            
+                            <Button 
+                                htmlType="button" 
+                                onClick={() => form.resetFields()}
+                                disabled={pushStatus === 'pushing'}
+                            >
+                                重置
+                            </Button>
+                        </Space>
+                    </Form.Item>
+                </Form>
+            </StyledCard>
+
+            {pushStatus === 'pushing' && currentTask && (
+                <StyledCard title="当前推流任务">
+                    <Descriptions bordered column={1}>
+                        <Descriptions.Item label="源地址">{currentTask.source}</Descriptions.Item>
+                        <Descriptions.Item label="目标地址">{currentTask.target}</Descriptions.Item>
+                        <Descriptions.Item label="状态">
+                            <span style={{ color: '#52c41a' }}>正在推流</span>
+                        </Descriptions.Item>
+                    </Descriptions>
+                </StyledCard>
+            )}
+        </Container>
+    );
+};
+
+export default RtspPush;

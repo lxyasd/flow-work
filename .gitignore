@@ -1,0 +1,23 @@
+﻿# Maven 构建产物
+target/
+*.jar
+*.war
+*.ear
+*.original
+
+# 上传文件/业务数据
+back/uploads/
+back/snapshots/
+
+# 测试报告
+surefire-reports/
+
+# IDE 配置文件（可选）
+.idea/
+*.iml
+.vscode/
+
+# 临时脚本/日志
+*.log
+*.ps1
+*.sh

@@ -1,0 +1,554 @@
+import React, { useState, useRef, useCallback } from "react";
+import styled from "styled-components";
+import axios from "axios";
+import SparkMD5 from "spark-md5";
+
+const CHUNK_SIZE = 1 * 1024 * 1024; // 1MB
+const CONCURRENT_UPLOADS = 3; // 并发上传数量
+const API_BASE_URL = 'http://localhost:8080/api/upload';
+
+// 分片信息
+type Chunk = {
+  index: number; // 分片索引
+  start: number; // 分片起始字节位置
+  end: number; // 分片结束字节位置
+  blob: Blob; // 分片数据
+  progress: number; // 分片上传进度
+  uploaded: boolean; // 是否已上传
+};
+
+// 上传阶段
+type UploadPhase = 'idle' | 'hashing' | 'ready' | 'uploading' | 'paused' | 'done' | 'error' | 'canceled';
+
+// 上传状态
+interface UploadStatus {
+  fileName: string; // 文件名
+  fileSize: number; // 文件大小
+  fileHash: string; // 文件哈希值
+  totalChunks: number; // 总分片数
+  uploadedChunks: number; // 已上传分片数
+  percentage: number; // 上传进度百分比
+  status: UploadPhase; // 上传阶段
+  error?: string; // 上传错误信息
+}
+
+const Wrapper = styled.div`
+  border: 2px dashed #94a3b8;
+  border-radius: 8px;
+  padding: 24px;
+  background: #f8fafc;
+  color: #334155;
+  text-align: center;
+`;
+
+const Actions = styled.div`
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  margin-top: 16px;
+  flex-wrap: wrap;
+`;
+
+const Button = styled.button`
+  background: #2563eb;
+  color: #fff;
+  padding: 8px 14px;
+  border-radius: 6px;
+  border: none;
+  cursor: pointer;
+  font-size: 14px;
+  &[disabled] { opacity: 0.6; cursor: not-allowed; }
+`;
+
+const SecondaryButton = styled(Button)`
+  background: #0ea5e9;
+`;
+
+const DangerButton = styled(Button)`
+  background: #ef4444;
+`;
+
+const ProgressOuter = styled.div`
+  height: 12px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+  margin-top: 16px;
+`;
+
+const ProgressInner = styled.div<{w: number}>`
+  height: 100%;
+  width: ${p => p.w}%;
+  background: linear-gradient(90deg, #22c55e, #16a34a);
+  transition: width 0.2s ease;
+`;
+
+const DropZone = styled.div`
+  padding: 24px;
+  border: 2px dashed #cbd5e1;
+  border-radius: 8px;
+  background: #f1f5f9;
+  margin-top: 12px;
+  color: #475569;
+  cursor: pointer;
+  &:hover {
+    background: #e2e8f0;
+    transition: background 0.2s;
+  }
+`;
+
+const FileUploader: React.FC = () => {
+  const [file, setFile] = useState<File | null>(null);
+  const [chunksState, setChunksState] = useState<Chunk[]>([]);
+  const [status, setStatus] = useState<UploadStatus>({
+    fileName: '',
+    fileSize: 0,
+    fileHash: '',
+    totalChunks: 0,
+    uploadedChunks: 0,
+    percentage: 0,
+    status: 'idle'
+  });
+
+  const pausedRef = useRef(false);
+  const canceledRef = useRef(false);
+  const controllersRef = useRef<Map<number, AbortController>>(new Map());
+  const pendingRef = useRef<number[]>([]);
+  const chunksRef = useRef<Chunk[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const createChunks = useCallback((f: File): Chunk[] => {
+    const total = Math.ceil(f.size / CHUNK_SIZE);
+    const arr: Chunk[] = [];
+    for (let i = 0; i < total; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, f.size);
+      arr.push({ 
+        index: i, 
+        start, 
+        end, 
+        blob: f.slice(start, end), 
+        progress: 0, 
+        uploaded: false 
+      });
+    }
+    return arr;
+  }, []);
+
+  const computeHash = useCallback(async (f: File) => {
+    return new Promise<string>((resolve, reject) => {
+      const startTime = performance.now(); // 记录开始时间
+      const spark = new SparkMD5.ArrayBuffer();
+      const reader = new FileReader();
+      const total = Math.ceil(f.size / CHUNK_SIZE);
+      let current = 0;
+
+      const loadNext = () => {
+        const start = current * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, f.size);
+        reader.readAsArrayBuffer(f.slice(start, end));
+      };
+
+      reader.onload = (e) => {
+        try {
+          spark.append((e.target as FileReader).result as ArrayBuffer);
+          current++;
+          setStatus(s => ({ 
+            ...s, 
+            status: 'hashing', 
+            percentage: Math.floor((current / total) * 100) 
+          }));
+          
+          if (current < total) {
+            loadNext();
+          } else {
+            const endTime = performance.now(); // 记录结束时间
+            const duration = (endTime - startTime).toFixed(2);
+            console.log(`文件哈希计算完成，耗时: ${duration} ms`);
+            resolve(spark.end());
+          }
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      reader.onerror = (err) => reject(err);
+      loadNext();
+    });
+  }, []);
+
+  const initOnServer = useCallback(async (hash: string, name: string, total: number) => {
+    // 移除内部 try-catch，让错误向上传播，确保初始化必须成功
+    const { data } = await axios.post(`${API_BASE_URL}/init`, { 
+      fileHash: hash, 
+      fileName: name, 
+      totalChunks: total 
+    });
+    console.log('Server initialization success:', data);
+    return Array.isArray(data?.uploaded) ? (data.uploaded as number[]) : [];
+  }, []);
+
+  const uploadChunk = useCallback(async (chunk: Chunk, hash: string, name: string, total: number, attempt = 0): Promise<void> => {
+    if (canceledRef.current) throw new Error('上传已取消');
+    
+    const controller = new AbortController();
+    controllersRef.current.set(chunk.index, controller);
+    
+    const form = new FormData();
+    form.append('file', chunk.blob);
+    form.append('fileHash', hash);
+    form.append('index', String(chunk.index));
+    form.append('total', String(total));
+    form.append('fileName', name);
+
+    // 打印调试信息，确保 index < total
+    console.log(`Uploading chunk: index=${chunk.index}, total=${total}, fileName=${name}`);
+
+    try {
+      await axios.post(`${API_BASE_URL}/chunk`, form, {
+        signal: controller.signal,
+        onUploadProgress: (progressEvent) => {
+          if (progressEvent.total) {
+            const prog = Math.floor((progressEvent.loaded / progressEvent.total) * 100);
+            setChunksState(prev => {
+              const copy = [...prev];
+              const c = copy.find(c => c.index === chunk.index);
+              if (c) c.progress = prog;
+              chunksRef.current = copy;
+              return copy;
+            });
+          }
+        }
+      });
+
+      // 更新分片状态
+      setChunksState(prev => {
+        const copy = [...prev];
+        const c = copy.find(c => c.index === chunk.index);
+        if (c) { 
+          c.uploaded = true; 
+          c.progress = 100; 
+        }
+        chunksRef.current = copy;
+        return copy;
+      });
+
+      controllersRef.current.delete(chunk.index);
+
+      // 更新整体进度
+      setStatus(s => {
+        const uploaded = s.uploadedChunks + 1;
+        const percentage = Math.floor((uploaded / total) * 100);
+        return { ...s, uploadedChunks: uploaded, percentage };
+      });
+    } catch (e) {
+      controllersRef.current.delete(chunk.index);
+      
+      // 重试机制
+      if (attempt < 2 && !canceledRef.current) {
+        console.log(`分片 ${chunk.index} 上传失败，正在重试 (${attempt + 1}/2)`);
+        await uploadChunk(chunk, hash, name, total, attempt + 1);
+      } else {
+        throw e;
+      }
+    }
+  }, []);
+
+  const runWorkers = useCallback(async () => {
+    const total = chunksRef.current.length;
+    console.log('runWorkers: Starting upload logic. Total chunks from chunksRef:', total);
+
+    if (total === 0) return;
+
+    const worker = async () => {
+      while (true) {
+        if (pausedRef.current || canceledRef.current) return;
+        
+        const idx = pendingRef.current.shift();
+        if (idx === undefined) return;
+        
+        const chunk = chunksRef.current.find(c => c.index === idx);
+        if (!chunk || chunk.uploaded) continue;
+
+        try {
+          await uploadChunk(chunk, status.fileHash, status.fileName, total);
+        } catch (e) {
+          if (!canceledRef.current) {
+            setStatus(s => ({ 
+              ...s, 
+              status: 'error', 
+              error: (e as Error)?.message || '上传失败' 
+            }));
+          }
+          return;
+        }
+      }
+    };
+
+    // 启动并发上传
+    const count = Math.min(CONCURRENT_UPLOADS, pendingRef.current.length);
+    const jobs = Array.from({ length: count }, () => worker());
+    await Promise.all(jobs);
+
+    // 检查是否所有分片都已上传完成
+    if (chunksRef.current.every(c => c.uploaded) && !canceledRef.current) {
+      try {
+        const { data } = await axios.post(`${API_BASE_URL}/merge`, { 
+          fileHash: status.fileHash, 
+          fileName: status.fileName, 
+          totalChunks: total 
+        });
+        
+        console.log('Merge success:', data);
+        if (data.fileUrl) {
+           console.log('File available at:', data.fileUrl);
+        }
+
+        setStatus(s => ({ ...s, status: 'done', percentage: 100 }));
+      } catch (e) {
+        setStatus(s => ({ 
+          ...s, 
+          status: 'error', 
+          error: (e as Error)?.message || '合并分片失败' 
+        }));
+      }
+    }
+  }, [status.fileHash, status.fileName, uploadChunk]);
+
+  const startUpload = useCallback(async () => {
+    if (!file) return;
+    if (file.size === 0) {
+      setStatus(s => ({ ...s, status: 'error', error: '文件大小不能为0' }));
+      return;
+    }
+    
+    // 重置状态
+    canceledRef.current = false;
+    pausedRef.current = false;
+    
+    // 更新初始状态
+    setStatus({ 
+      fileName: file.name, 
+      fileSize: file.size, 
+      fileHash: '', 
+      totalChunks: 0, 
+      uploadedChunks: 0, 
+      percentage: 0, 
+      status: 'hashing' 
+    });
+
+    try {
+      // 计算文件哈希
+      const hash = await computeHash(file);
+      
+      // 创建分片
+      const cs = createChunks(file);
+      setChunksState(cs);
+      chunksRef.current = cs;
+      const total = cs.length;
+
+      // 更新哈希和分片信息
+      setStatus(s => ({ 
+        ...s, 
+        fileHash: hash, 
+        totalChunks: total, 
+        status: 'ready' 
+      }));
+
+      // 检查服务器已上传的分片
+      const uploaded = await initOnServer(hash, file.name, total);
+      
+      // 更新已上传分片状态
+      if (uploaded.length > 0) {
+        const updatedChunks = cs.map(c => 
+          uploaded.includes(c.index) ? { ...c, uploaded: true, progress: 100 } : c
+        );
+        setChunksState(updatedChunks);
+        chunksRef.current = updatedChunks;
+      }
+
+      // 准备上传
+      setStatus(s => ({ 
+        ...s, 
+        status: 'uploading', 
+        uploadedChunks: uploaded.length, 
+        percentage: Math.floor((uploaded.length / total) * 100) 
+      }));
+
+      // 设置待上传分片
+      pendingRef.current = cs
+        .filter(c => !uploaded.includes(c.index))
+        .map(c => c.index);
+
+      // 开始上传
+      await runWorkers();
+    } catch (error) {
+      setStatus(s => ({ 
+        ...s, 
+        status: 'error', 
+        error: (error as Error)?.message || '初始化上传失败' 
+      }));
+    }
+  }, [file, computeHash, createChunks, initOnServer, runWorkers]);
+
+  const handlePause = useCallback(() => {
+    pausedRef.current = true;
+    setStatus(s => ({ ...s, status: 'paused' }));
+  }, []);
+
+  const handleResume = useCallback(async () => {
+    if (status.status !== 'paused') return;
+    
+    pausedRef.current = false;
+    setStatus(s => ({ ...s, status: 'uploading' }));
+    
+    // 重新设置待上传分片
+    pendingRef.current = chunksRef.current
+      .filter(c => !c.uploaded)
+      .map(c => c.index);
+    
+    await runWorkers();
+  }, [status.status, runWorkers]);
+
+  const handleCancel = useCallback(() => {
+    canceledRef.current = true;
+    controllersRef.current.forEach(controller => controller.abort());
+    controllersRef.current.clear();
+    setStatus(s => ({ ...s, status: 'canceled', error: '上传已取消' }));
+  }, []);
+
+  const handleReset = useCallback(() => {
+    // 重置所有状态
+    canceledRef.current = false;
+    pausedRef.current = false;
+    controllersRef.current.forEach(controller => controller.abort());
+    controllersRef.current.clear();
+    
+    setFile(null);
+    setChunksState([]);
+    chunksRef.current = [];
+    pendingRef.current = [];
+    
+    setStatus({
+      fileName: '',
+      fileSize: 0,
+      fileHash: '',
+      totalChunks: 0,
+      uploadedChunks: 0,
+      percentage: 0,
+      status: 'idle'
+    });
+  }, []);
+
+  const onFileSelect = useCallback((f?: File) => {
+    if (!f) return;
+    setFile(f);
+    setStatus(s => ({
+      ...s,
+      fileName: f.name,
+      fileSize: f.size,
+      status: 'idle'
+    }));
+  }, []);
+
+  const onInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    onFileSelect(f);
+  }, [onFileSelect]);
+
+  const onDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files?.[0];
+    onFileSelect(f);
+  }, [onFileSelect]);
+
+  const onDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+  }, []);
+
+  const handleFileInputClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  return (
+    <Wrapper>
+      <Actions>
+        <Button onClick={handleFileInputClick}>选择文件</Button>
+        <SecondaryButton 
+          onClick={startUpload} 
+          disabled={!file || ['uploading', 'hashing', 'done', 'error'].includes(status.status)}
+        >
+          开始上传
+        </SecondaryButton>
+        {/* 
+        <Button 
+          onClick={handlePause} 
+          disabled={status.status !== 'uploading'}
+        >
+          暂停
+        </Button>
+        <Button 
+          onClick={handleResume} 
+          disabled={status.status !== 'paused'}
+        >
+          继续
+        </Button>
+        <DangerButton 
+          onClick={handleCancel} 
+          disabled={!['uploading', 'paused'].includes(status.status)}
+        >
+          取消
+        </DangerButton>
+        <Button onClick={handleReset}>重置</Button> 
+        */}
+      </Actions>
+      
+      <input 
+        ref={fileInputRef} 
+        type="file" 
+        onChange={onInputChange} 
+        style={{ display: 'none' }} 
+      />
+      
+      <DropZone 
+        onDrop={onDrop} 
+        onDragOver={onDragOver}
+        onClick={handleFileInputClick}
+      >
+        拖拽文件到此或点击“选择文件”
+      </DropZone>
+      
+      {file && (
+        <div style={{ marginTop: 16 }}>
+          <div style={{ fontSize: 14 }}>
+            文件: {status.fileName}，大小: {(status.fileSize / (1024 * 1024)).toFixed(2)} MB
+          </div>
+          <div style={{ fontSize: 14, marginTop: 8 }}>
+            状态: {status.status === 'hashing' ? '计算哈希中' : 
+                  status.status === 'uploading' ? '上传中' : 
+                  status.status === 'paused' ? '已暂停' : 
+                  status.status === 'done' ? '上传完成' : 
+                  status.status === 'error' ? '上传失败' : 
+                  status.status === 'canceled' ? '已取消' : '就绪'}
+          </div>
+          
+          <ProgressOuter>
+            <ProgressInner w={status.percentage} />
+          </ProgressOuter>
+          
+          {status.error && (
+            <div style={{ color: '#ef4444', marginTop: 8 }}>
+              错误: {status.error}
+            </div>
+          )}
+          
+          <div style={{ marginTop: 8, fontSize: 12 }}>
+            分片: {status.uploadedChunks}/{status.totalChunks} ({status.percentage}%)
+          </div>
+        </div>
+      )}
+    </Wrapper>
+  );
+};
+
+export default FileUploader;
